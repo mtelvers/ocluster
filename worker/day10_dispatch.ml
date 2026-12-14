@@ -156,9 +156,11 @@ let run ~cache_dir ~state_dir ~switch ~log ~src custom =
       (* [day10 build] runs dune in [src] and writes _build there. The checkout
          is created by the worker (root-owned, per-job, ephemeral) but day10
          builds as its own container user, so make it writable first. Safe:
-         [src] is a unique per-job temp dir, not shared between jobs. *)
+         [src] is a unique per-job temp dir, not shared between jobs.
+         Not on Windows: there is no chmod, and day10's container runs as
+         ContainerAdministrator, which can already write the checkout. *)
       let prepare =
-        if verb = "build" then
+        if verb = "build" && not Sys.win32 then
           Process.check_call ~label:"chmod-src" ~switch ~log [ "chmod"; "-R"; "a+rwX"; src ]
         else Lwt_result.return ()
       in
