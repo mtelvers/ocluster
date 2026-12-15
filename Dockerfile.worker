@@ -9,6 +9,7 @@ RUN echo '(lang dune 3.0)' | \
     tee obuilder/dune-project | \
     tee ./dune-project
 RUN opam pin -yn /src/obuilder/
+RUN opam option --global solver=builtin-0install
 RUN opam install -y --deps-only .
 ADD --chown=opam . .
 RUN opam exec -- dune subst
