@@ -12,28 +12,123 @@ type t = {
   cond : unit Lwt_condition.t;          (* fires when a prune pass finishes / space is fine *)
 }
 
-(* [day10 prune --base --temp --days N]: delete the base images built more than N
-   days ago, and the layers that installed system packages on them, for the next
-   build on each platform to make a fresh base from the current package index;
-   and reclaim any temp-* directories a killed build left behind (unmounting
-   whatever they still hold). Both must run with nothing building: --base reads a
-   base that is being removed, and --temp cannot tell a live temp dir from an
-   abandoned one. [run] holds new builds back until it is done, and the schedule
-   only starts it when the worker is idle. *)
-let rebase t ~days =
-  let argv = [| "day10"; "prune"; "--cache-dir"; t.cache_dir; "--base"; "--temp"; "--days"; string_of_int days |] in
-  Log.info (fun f -> f "Replacing day10 base images: %s" (String.concat " " (Array.to_list argv)));
-  t.rebasing <- true;
-  Lwt.finalize
-    (fun () ->
-       Lwt_process.exec ("", argv) >|= function
-       | Unix.WEXITED 0 -> ()
-       | Unix.WEXITED n -> Log.warn (fun f -> f "day10 prune --base --temp exited with code %d" n)
-       | Unix.WSIGNALED _ | Unix.WSTOPPED _ -> Log.warn (fun f -> f "day10 prune --base --temp was killed by a signal"))
-    (fun () ->
-       t.rebasing <- false;
-       Lwt_condition.broadcast t.cond ();
-       Lwt.return_unit)
+(* A platform directory in the cache is named distribution-version-arch, as
+   day10's [Config.os_key] writes it: the architecture after the last dash and
+   the distribution before the first, the version between (debian-testing,
+   opensuse-tumbleweed). *)
+let split_os_key key =
+  match String.index_opt key '-', String.rindex_opt key '-' with
+  | Some first, Some last when first < last ->
+    Some (String.sub key 0 first, String.sub key (first + 1) (last - first - 1), String.sub key (last + 1) (String.length key - last - 1))
+  | _ -> None
+
+(* The platforms that have a base, with when each base was built: the mtime of
+   its build log, which day10 writes as it builds the base and renames into
+   place with it. *)
+let bases t =
+  match Sys.readdir t.cache_dir with
+  | exception Sys_error _ -> []
+  | names ->
+    Array.to_list names
+    |> List.filter_map (fun key ->
+        match Unix.stat (Filename.concat t.cache_dir (Filename.concat key (Filename.concat "base" "build.log"))) with
+        | { Unix.st_mtime; _ } -> Option.map (fun parts -> (key, parts, st_mtime)) (split_os_key key)
+        | exception Unix.Unix_error _ -> None)
+
+(* Versions compared component by component, numerically where both are
+   numbers, which is enough to pick the newest of a package's releases. *)
+let compare_versions a b =
+  let parts v = String.split_on_char '.' v in
+  let rec go = function
+    | [], [] -> 0
+    | [], _ -> -1
+    | _, [] -> 1
+    | x :: xs, y :: ys ->
+      let c = match int_of_string_opt x, int_of_string_opt y with
+        | Some x, Some y -> compare x y
+        | _ -> compare x y
+      in
+      if c <> 0 then c else go (xs, ys)
+  in
+  go (parts a, parts b)
+
+let capture ?cwd argv =
+  Lwt_process.pread ?cwd ~stderr:`Dev_null ("", Array.of_list argv) >|= String.trim
+
+(* The package a warm-up builds: one with a system dependency (gmp), so the
+   base's depext handling is exercised, and the compiler's layers are warmed
+   for the jobs that follow. *)
+let warm_package = "zarith"
+let warm_ocaml = "ocaml.5.5.2"
+
+(* Build [platform]'s base again, by running a health-check of [warm_package]
+   on it, against the newest commit the worker's opam-repository mirror has
+   fetched: the base build fetches every depext the repository names
+   (--prefetch-base), while the worker is idle rather than in the first real
+   job's time.  A real job for the same platform meanwhile waits on day10's own
+   lock for the base, as it would for any base build. *)
+let warm t ~mirror (key, (distribution, version, arch), _) =
+  capture ~cwd:mirror [ "git"; "rev-parse"; "refs/remotes/origin/master" ] >>= fun commit ->
+  capture ~cwd:mirror [ "git"; "ls-tree"; "--name-only"; commit ^ ":packages/" ^ warm_package ] >>= fun listing ->
+  let prefix = warm_package ^ "." in
+  let versions =
+    String.split_on_char '\n' listing
+    |> List.filter_map (fun l ->
+        if String.length l > String.length prefix && String.sub l 0 (String.length prefix) = prefix
+        then Some (String.sub l (String.length prefix) (String.length l - String.length prefix)) else None)
+  in
+  match List.sort (fun a b -> compare_versions b a) versions, commit with
+  | [], _ | _, "" ->
+    Log.warn (fun f -> f "Not warming %s: no %s in the opam-repository mirror %s" key warm_package mirror);
+    Lwt.return_unit
+  | newest :: _, _ ->
+    let argv =
+      [ "day10"; "health-check"; "--cache-dir"; t.cache_dir; "--opam-repository"; mirror ^ ":" ^ commit;
+        "--ocaml-version"; warm_ocaml; "--os"; "linux"; "--arch"; arch;
+        "--os-distribution"; distribution; "--os-version"; version; "--prefetch-base"; prefix ^ newest ]
+    in
+    Log.info (fun f -> f "Warming the %s base: %s" key (String.concat " " argv));
+    let t0 = Unix.gettimeofday () in
+    Lwt_process.exec ~stdout:`Dev_null ~stderr:`Dev_null ("", Array.of_list argv) >|= fun status ->
+    let took = Unix.gettimeofday () -. t0 in
+    match status with
+    | Unix.WEXITED 0 when Sys.file_exists (Filename.concat t.cache_dir (Filename.concat key "base")) ->
+      Log.info (fun f -> f "Warmed the %s base in %.0fs" key took)
+    | Unix.WEXITED n -> Log.warn (fun f -> f "Warming the %s base exited with code %d after %.0fs" key n took)
+    | Unix.WSIGNALED _ | Unix.WSTOPPED _ -> Log.warn (fun f -> f "Warming the %s base was killed by a signal" key)
+
+(* One step of keeping the bases current: the single oldest base built more
+   than [days] days ago, replaced.  One at a time, so that a worker's bases,
+   however many were built together, come due and are rebuilt apart, and
+   chosen by each base's own age, so that restarting the worker postpones
+   nothing.  The base and the layers that installed system packages on it are
+   deleted as [day10 prune --base] deletes them, with nothing building, and the
+   base is then built again at once by [warm], in the background.  Returns
+   whether a base was replaced, for the caller to know that a warm-up is now
+   running. *)
+let refresh_oldest t ~mirror ~days =
+  let cutoff = Unix.gettimeofday () -. (float_of_int days *. 86400.0) in
+  match List.filter (fun (_, _, built) -> built < cutoff) (bases t)
+        |> List.sort (fun (_, _, a) (_, _, b) -> compare a b) with
+  | [] ->
+    Log.info (fun f -> f "No day10 base built more than %d day(s) ago" days);
+    Lwt.return None
+  | ((key, (distribution, version, arch), _) as oldest) :: rest ->
+    let argv = [| "day10"; "prune"; "--cache-dir"; t.cache_dir; "--base"; "--temp"; "--days"; string_of_int days;
+                  "--os-distribution"; distribution; "--os-version"; version; "--arch"; arch |] in
+    Log.info (fun f -> f "Replacing the %s base (%d more due): %s" key (List.length rest) (String.concat " " (Array.to_list argv)));
+    t.rebasing <- true;
+    Lwt.finalize
+      (fun () ->
+         Lwt_process.exec ("", argv) >|= function
+         | Unix.WEXITED 0 -> ()
+         | Unix.WEXITED n -> Log.warn (fun f -> f "day10 prune --base exited with code %d" n)
+         | Unix.WSIGNALED _ | Unix.WSTOPPED _ -> Log.warn (fun f -> f "day10 prune --base was killed by a signal"))
+      (fun () ->
+         t.rebasing <- false;
+         Lwt_condition.broadcast t.cond ();
+         Lwt.return_unit)
+    >|= fun () -> Some (match mirror with Some mirror -> warm t ~mirror oldest | None -> Lwt.return_unit)
 
 let prune t =
   let policy = match t.max_size with

@@ -251,12 +251,14 @@ let day10_rebase_period =
   Arg.value @@
   Arg.opt Arg.(some float) None @@
   Arg.info
-    ~doc:"If using day10, periodically run $(b,day10 prune --base) to replace the cached base images \
-          that have grown old, along with the layers that installed system packages on them; the next \
-          build makes a fresh base from the current package index. The value is the schedule interval \
-          in hours. It runs only when no build is in flight, and is otherwise tried again an hour \
-          later; the worker is never paused for it, and a job arriving during the run waits the few \
-          seconds it takes."
+    ~doc:"If using day10, every $(docv) hours replace the single oldest cached base image built more \
+          than $(b,--day10-rebase-days) days ago: $(b,day10 prune --base) deletes it, with the layers that \
+          installed system packages on it, and a $(b,day10 health-check --prefetch-base) of a small \
+          package then builds it again at once, in the background, against the newest commit in the \
+          worker's opam-repository mirror, so it is ready before the next job on that platform needs it. \
+          One base per pass, so bases built together are replaced apart. A pass does nothing while a build \
+          is in flight or the previous base is still building; the worker is never paused for it, and a \
+          job arriving during the prune waits the few seconds it takes."
     ~docv:"HOURS"
     ~docs:"DAY10"
     ["day10-rebase-period"]
@@ -265,8 +267,9 @@ let day10_rebase_days =
   Arg.value @@
   Arg.opt Arg.int 7 @@
   Arg.info
-    ~doc:"Passed to $(b,day10 prune --base) as $(b,--days): a base image built within this many days \
-          is left alone, so a scheduled run replaces only what has aged."
+    ~doc:"A base image built within this many days is left alone by $(b,--day10-rebase-period), so a \
+          pass replaces only what has aged. Each base's age is read from the cache, so restarting the \
+          worker postpones nothing."
     ~docv:"DAYS"
     ~docs:"DAY10"
     ["day10-rebase-days"]

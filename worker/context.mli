@@ -30,6 +30,10 @@ val with_build_context :
 (** [with_build_context t ~log descr fn] runs [fn dir], where [dir] is a
     temporary directory containing the requested build context. *)
 
+val mirror_dir : t -> url:string -> string
+(** [mirror_dir t ~url] is where the local Git mirror of [url] is, or would be:
+    the path {!ensure_opam_repository} returns, without fetching anything. *)
+
 val ensure_opam_repository :
   t ->
   switch:Lwt_switch.t ->

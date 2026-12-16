@@ -217,6 +217,8 @@ let with_build_context t ~log descr fn =
   build_context t ~log ~tmpdir descr >>!= fun () ->
   fn tmpdir
 
+let mirror_dir t ~url = Repo.local_copy (repo t url)
+
 let ensure_opam_repository t ~switch ~log ~url ~commits =
   (* Make every commit in [commits] of [url] available in the shared Git mirror
      without checking out a worktree, and return the mirror path. Unlike

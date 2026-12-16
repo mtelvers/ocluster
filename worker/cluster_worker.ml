@@ -239,30 +239,40 @@ let rec maybe_prune t queue =
       Unix.sleep (60 * 60);
       maybe_prune t queue
 
-(* Scheduled day10 base-image replacement: every [period] seconds, run
-   [day10 prune --base --days N], which deletes the base images older than N
-   days together with the layers that installed system packages on them, so
-   that the next build on each platform makes a fresh base from the current
-   package index.
+(* Scheduled day10 base-image replacement: every [period] seconds, replace the
+   single oldest base built more than [days] days ago and build it again in the
+   background (Day10.refresh_oldest), so that a worker's bases come due and are
+   rebuilt one at a time rather than all together, and the rebuilt base is
+   ready, with its depexts fetched, before the next real job on the platform.
 
    It runs on the clock rather than from the pop loop, which only turns when a
    job arrives and so would start it at the busiest moment, and it never pauses
-   the queue: a build in flight would be reading a base, so if anything is
-   building when the time comes it is skipped and tried again in an hour. The
-   pop stays pending meanwhile; a job that arrives during the run waits on the
-   same gate the space prune uses, in [Day10.run], and that is seconds. *)
-let rebase_schedule t day10 ~period ~days =
-  let rec loop delay =
-    Lwt_unix.sleep delay >>= fun () ->
+   the queue.  A pass does nothing while a build is in flight, since the prune
+   deletes layers a build may be reading, nor while the previous pass's
+   warm-up is still building, since the prune's --temp would take that build's
+   temp directory for an abandoned one; the next pass tries again.  A job that
+   arrives during the prune waits on the same gate the space prune uses, in
+   [Day10.run]; one that arrives during the warm-up runs, waiting only if it
+   needs the same platform's base, on day10's own lock. *)
+let rebase_schedule t day10 ~period ~days ~mirror =
+  let warming = ref Lwt.return_unit in
+  let rec loop () =
+    Lwt_unix.sleep period >>= fun () ->
     if t.in_use > 0 then (
-      Log.info (fun f -> f "day10 base replacement due, but %d build(s) in flight; will try again in an hour." t.in_use);
-      loop 3600.0
+      Log.info (fun f -> f "day10 base replacement: %d build(s) in flight; next pass in %.0f minutes." t.in_use (period /. 60.));
+      loop ()
+    ) else if Lwt.state !warming = Lwt.Sleep then (
+      Log.info (fun f -> f "day10 base replacement: the last base is still warming; next pass in %.0f minutes." (period /. 60.));
+      loop ()
     ) else
+      let mirror = Option.bind mirror (fun dir -> if Sys.file_exists dir then Some dir else None) in
       Prometheus_lwt.Summary.observe_time Metrics.day10_rebase_time
-        (fun () -> Day10.rebase day10 ~days)
-      >>= fun () -> loop period
+        (fun () -> Day10.refresh_oldest day10 ~mirror ~days)
+      >>= fun started ->
+      Option.iter (fun p -> warming := p; Lwt.async (fun () -> p)) started;
+      loop ()
   in
-  Lwt.async (fun () -> loop period)
+  Lwt.async loop
 
 let healthcheck obuilder =
   let t0 = Unix.gettimeofday () in
@@ -576,7 +586,11 @@ let run ?switch ?build ?day10_cache ?day10_prune_threshold ?day10_cache_max_size
     allow_push;
   } in
   begin match day10, day10_rebase_period with
-    | Some day10, Some hours -> rebase_schedule t day10 ~period:(hours *. 3600.) ~days:day10_rebase_days
+    | Some day10, Some hours ->
+      (* The mirror the day10 dispatch fetches opam-repository into, whose
+         newest commit a warm-up builds against. *)
+      let mirror = Some (Context.mirror_dir t.context ~url:Day10_dispatch.default_opam_repository) in
+      rebase_schedule t day10 ~period:(hours *. 3600.) ~days:day10_rebase_days ~mirror
     | _ -> ()
   end;
   Lwt_switch.add_hook_or_exec switch (fun () ->
