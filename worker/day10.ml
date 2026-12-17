@@ -55,18 +55,6 @@ let compare_versions a b =
 let capture ?cwd argv =
   Lwt_process.pread ?cwd ~stderr:`Dev_null ("", Array.of_list argv) >|= String.trim
 
-(* The host's OS as day10's --os names it: a cache holds the host's own
-   platforms, whose directory names give distribution, version and
-   architecture but not the OS. *)
-let host_os () =
-  if Sys.win32 then Lwt.return "win32"
-  else
-    capture [ "uname"; "-s" ] >|= function
-    | "FreeBSD" -> "freebsd"
-    | "Darwin" -> "macos"
-    | "OpenBSD" -> "openbsd"
-    | _ -> "linux"
-
 (* The package a warm-up builds: one with a system dependency (gmp), so the
    base's depext handling is exercised, and the compiler's layers are warmed
    for the jobs that follow. *)
@@ -80,7 +68,6 @@ let warm_ocaml = "ocaml.5.5.2"
    job's time.  A real job for the same platform meanwhile waits on day10's own
    lock for the base, as it would for any base build. *)
 let warm t ~mirror (key, (distribution, version, arch), _) =
-  host_os () >>= fun os ->
   capture ~cwd:mirror [ "git"; "rev-parse"; "refs/remotes/origin/master" ] >>= fun commit ->
   capture ~cwd:mirror [ "git"; "ls-tree"; "--name-only"; commit ^ ":packages/" ^ warm_package ] >>= fun listing ->
   let prefix = warm_package ^ "." in
@@ -97,7 +84,7 @@ let warm t ~mirror (key, (distribution, version, arch), _) =
   | newest :: _, _ ->
     let argv =
       [ "day10"; "health-check"; "--cache-dir"; t.cache_dir; "--opam-repository"; mirror ^ ":" ^ commit;
-        "--ocaml-version"; warm_ocaml; "--os"; os; "--arch"; arch;
+        "--ocaml-version"; warm_ocaml; "--arch"; arch;
         "--os-distribution"; distribution; "--os-version"; version; "--prefetch-base"; prefix ^ newest ]
     in
     Log.info (fun f -> f "Warming the %s base: %s" key (String.concat " " argv));
